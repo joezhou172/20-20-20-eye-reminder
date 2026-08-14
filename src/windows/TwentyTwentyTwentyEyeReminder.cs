@@ -11,6 +11,9 @@ namespace TwentyTwentyTwentyEyeReminder
 {
     internal static class Program
     {
+        private const string SingleInstanceMutexName = "Local\\TwentyTwentyTwentyEyeReminderExe";
+        internal const string ActivateEventName = "Local\\TwentyTwentyTwentyEyeReminderActivate";
+
         [STAThread]
         private static int Main(string[] args)
         {
@@ -19,10 +22,11 @@ namespace TwentyTwentyTwentyEyeReminder
             var options = ReminderOptions.Parse(args);
             bool createdNew;
 
-            using (var mutex = new Mutex(true, "Local\\TwentyTwentyTwentyEyeReminderExe", out createdNew))
+            using (var mutex = new Mutex(true, SingleInstanceMutexName, out createdNew))
             {
                 if (!createdNew)
                 {
+                    SignalExistingInstance();
                     return 0;
                 }
 
@@ -48,6 +52,21 @@ namespace TwentyTwentyTwentyEyeReminder
             }
 
             return 0;
+        }
+
+        private static void SignalExistingInstance()
+        {
+            try
+            {
+                using (var activateEvent = EventWaitHandle.OpenExisting(ActivateEventName))
+                {
+                    activateEvent.Set();
+                }
+            }
+            catch
+            {
+                // The existing instance may still be creating its activation event.
+            }
         }
     }
 
@@ -649,8 +668,37 @@ namespace TwentyTwentyTwentyEyeReminder
     {
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string ValueName = "TwentyTwentyTwentyEyeReminder";
+        private const string StartupScriptName = "TwentyTwentyTwentyEyeReminder.vbs";
 
         public static bool IsEnabled()
+        {
+            if (IsRegistryEnabled())
+            {
+                return true;
+            }
+
+            return File.Exists(GetStartupScriptPath());
+        }
+
+        public static bool Enable()
+        {
+            if (TryEnableRegistry())
+            {
+                TryDeleteStartupScript();
+                return true;
+            }
+
+            return TryEnableStartupScript();
+        }
+
+        public static bool Disable()
+        {
+            bool registryDisabled = TryDisableRegistry();
+            bool scriptDisabled = TryDeleteStartupScript();
+            return registryDisabled && scriptDisabled;
+        }
+
+        private static bool IsRegistryEnabled()
         {
             try
             {
@@ -671,11 +719,11 @@ namespace TwentyTwentyTwentyEyeReminder
             }
         }
 
-        public static bool Enable()
+        private static bool TryEnableRegistry()
         {
             try
             {
-                using (var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true))
+                using (var key = Registry.CurrentUser.CreateSubKey(RunKeyPath))
                 {
                     if (key == null)
                     {
@@ -692,7 +740,7 @@ namespace TwentyTwentyTwentyEyeReminder
             }
         }
 
-        public static bool Disable()
+        private static bool TryDisableRegistry()
         {
             try
             {
@@ -715,6 +763,56 @@ namespace TwentyTwentyTwentyEyeReminder
             {
                 return false;
             }
+        }
+
+        private static bool TryEnableStartupScript()
+        {
+            try
+            {
+                string startupFolder = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+                if (string.IsNullOrWhiteSpace(startupFolder))
+                {
+                    return false;
+                }
+
+                if (!Directory.Exists(startupFolder))
+                {
+                    Directory.CreateDirectory(startupFolder);
+                }
+
+                string script =
+                    "Set shell = CreateObject(\"WScript.Shell\")\r\n" +
+                    "shell.Run \"\"\"" + Application.ExecutablePath.Replace("\"", "\"\"") + "\"\"\" /quiet\", 0, False\r\n";
+                File.WriteAllText(GetStartupScriptPath(), script);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryDeleteStartupScript()
+        {
+            try
+            {
+                string path = GetStartupScriptPath();
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string GetStartupScriptPath()
+        {
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), StartupScriptName);
         }
 
         private static string Quote(string path)
@@ -994,6 +1092,8 @@ namespace TwentyTwentyTwentyEyeReminder
         private readonly ToolStripMenuItem startupItem;
         private readonly Icon appIcon;
         private readonly SoftSoundTheme soundTheme;
+        private readonly EventWaitHandle activateEvent;
+        private readonly RegisteredWaitHandle activateWait;
         private CountdownOverlayForm countdownOverlay;
         private GlobalHotkeyWindow globalHotkey;
         private DateTime nextReminderAt;
@@ -1001,6 +1101,7 @@ namespace TwentyTwentyTwentyEyeReminder
         private DateTime? breakEndsAt;
         private bool isPaused;
         private bool reminderPending;
+        private volatile bool activateRequested;
         private ReminderPopup popup;
         private DashboardForm dashboard;
 
@@ -1010,6 +1111,19 @@ namespace TwentyTwentyTwentyEyeReminder
             appIcon = IconFactory.CreateAppIcon();
             soundTheme = new SoftSoundTheme();
             nextReminderAt = DateTime.Now.AddMinutes(options.IntervalMinutes);
+
+            bool activateEventCreated;
+            activateEvent = new EventWaitHandle(
+                false,
+                EventResetMode.AutoReset,
+                Program.ActivateEventName,
+                out activateEventCreated);
+            activateWait = ThreadPool.RegisterWaitForSingleObject(
+                activateEvent,
+                delegate { activateRequested = true; },
+                null,
+                Timeout.Infinite,
+                false);
 
             statusItem = new ToolStripMenuItem { Enabled = false };
             resumeItem = new ToolStripMenuItem(Text("\u6062\u590d\u63d0\u9192"));
@@ -1082,6 +1196,16 @@ namespace TwentyTwentyTwentyEyeReminder
                     timer.Dispose();
                 }
 
+                if (activateWait != null)
+                {
+                    activateWait.Unregister(null);
+                }
+
+                if (activateEvent != null)
+                {
+                    activateEvent.Dispose();
+                }
+
                 if (popup != null)
                 {
                     var currentPopup = popup;
@@ -1151,6 +1275,12 @@ namespace TwentyTwentyTwentyEyeReminder
         private void OnTick()
         {
             var now = DateTime.Now;
+
+            if (activateRequested)
+            {
+                activateRequested = false;
+                ShowDashboard();
+            }
 
             if (isPaused)
             {
